@@ -1,0 +1,14 @@
+{
+  "name": "notion-to-obsidian-import",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Bulk import Notion markdown export into Obsidian vault",
+  "scripts": {
+    "start": "node index.mjs"
+  },
+  "dependencies": {
+    "csv-parse": "^5.5.0",
+    "glob": "^10.3.0",
+    "js-yaml": "^4.1.0"
+  }
+}

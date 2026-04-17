@@ -1,0 +1,126 @@
+{
+  "name": "Notion → Obsidian Sync",
+  "nodes": [
+    {
+      "id": "trigger-sync",
+      "name": "Every 15 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [0, 0],
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "minutes", "minutesInterval": 15 }]
+        }
+      }
+    },
+    {
+      "id": "notion-search-sync",
+      "name": "Search Recent Pages",
+      "type": "n8n-nodes-base.notion",
+      "typeVersion": 2.2,
+      "position": [220, 0],
+      "parameters": {
+        "resource": "page",
+        "operation": "search",
+        "text": "",
+        "simple": true,
+        "options": {
+          "sort": {
+            "sortValue": [{ "direction": "descending", "timestamp": "last_edited_time" }]
+          }
+        },
+        "limit": 50
+      },
+      "credentials": { "notionApi": { "id": "", "name": "Notion account" } },
+      "notes": "Fetches 50 most recently edited Notion pages."
+    },
+    {
+      "id": "filter-new-updated",
+      "name": "Filter New/Updated",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 0],
+      "parameters": {
+        "jsCode": "// Compare against stored sync state in workflow static data\nconst staticData = $getWorkflowStaticData('global');\nconst syncState = staticData.syncState || {};\n\nconst items = $input.all();\nconst newOrUpdated = [];\n\nfor (const item of items) {\n  const pageId = item.json.id;\n  const lastEdited = item.json.last_edited_time;\n  if (syncState[pageId] && syncState[pageId] === lastEdited) continue;\n  newOrUpdated.push({ json: item.json });\n}\n\nreturn newOrUpdated;"
+      },
+      "notes": "Filters to pages new or edited since last sync. Uses n8n workflow static data."
+    },
+    {
+      "id": "get-blocks-sync",
+      "name": "Get Page Blocks",
+      "type": "n8n-nodes-base.notion",
+      "typeVersion": 2.2,
+      "position": [660, 0],
+      "parameters": {
+        "resource": "block",
+        "operation": "getAll",
+        "blockId": { "mode": "id", "__rl": true, "value": "={{ $json.id }}" },
+        "returnAll": true
+      },
+      "credentials": { "notionApi": { "id": "", "name": "Notion account" } },
+      "notes": "Fetches all content blocks from each Notion page"
+    },
+    {
+      "id": "convert-to-md",
+      "name": "Convert to Markdown",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [880, 0],
+      "parameters": {
+        "jsCode": "// Comprehensive Notion block-to-markdown converter\nfunction blocksToMarkdown(blocks) {\n  const lines = [];\n  let i = 0;\n  while (i < blocks.length) {\n    const b = blocks[i].json || blocks[i];\n    const type = b.type;\n    if (!type) { i++; continue; }\n    const content = b[type];\n    if (!content && type !== 'divider') { i++; continue; }\n    switch (type) {\n      case 'paragraph': lines.push(richTextToMd(content.rich_text)); lines.push(''); break;\n      case 'heading_1': lines.push(`# ${richTextToMd(content.rich_text)}`); lines.push(''); break;\n      case 'heading_2': lines.push(`## ${richTextToMd(content.rich_text)}`); lines.push(''); break;\n      case 'heading_3': lines.push(`### ${richTextToMd(content.rich_text)}`); lines.push(''); break;\n      case 'bulleted_list_item': lines.push(`- ${richTextToMd(content.rich_text)}`); break;\n      case 'numbered_list_item': lines.push(`1. ${richTextToMd(content.rich_text)}`); break;\n      case 'to_do': lines.push(`- [${content.checked ? 'x' : ' '}] ${richTextToMd(content.rich_text)}`); break;\n      case 'toggle': lines.push(`> **${richTextToMd(content.rich_text)}**`); lines.push(''); break;\n      case 'quote': lines.push(`> ${richTextToMd(content.rich_text)}`); lines.push(''); break;\n      case 'callout': { const icon = content.icon?.emoji || ''; lines.push(`> ${icon} ${richTextToMd(content.rich_text)}`); lines.push(''); break; }\n      case 'code': { const lang = content.language || ''; lines.push(`\\`\\`\\`${lang}`); lines.push(richTextToMd(content.rich_text)); lines.push('```'); lines.push(''); break; }\n      case 'equation': lines.push(`$$${content.expression || ''}$$`); lines.push(''); break;\n      case 'divider': lines.push('---'); lines.push(''); break;\n      case 'image': { const url = content.file?.url || content.external?.url || ''; const caption = content.caption ? richTextToMd(content.caption) : ''; if (url) { lines.push(`![${caption}](${url})`); lines.push(''); } break; }\n      case 'video': { const vUrl = content.file?.url || content.external?.url || ''; if (vUrl) lines.push(`[Video](${vUrl})`); lines.push(''); break; }\n      case 'file': case 'pdf': { const fUrl = content.file?.url || content.external?.url || ''; const fCaption = content.caption ? richTextToMd(content.caption) : type; if (fUrl) lines.push(`[${fCaption}](${fUrl})`); lines.push(''); break; }\n      case 'bookmark': { const bUrl = content.url || ''; const bCaption = content.caption ? richTextToMd(content.caption) : bUrl; if (bUrl) lines.push(`[${bCaption}](${bUrl})`); lines.push(''); break; }\n      case 'embed': case 'link_preview': { const eUrl = content.url || ''; if (eUrl) lines.push(`[${eUrl}](${eUrl})`); lines.push(''); break; }\n      case 'table': { const rows = []; let j = i + 1; while (j < blocks.length) { const rb = blocks[j].json || blocks[j]; if (rb.type !== 'table_row') break; rows.push((rb.table_row?.cells || []).map(c => richTextToMd(c))); j++; } if (rows.length > 0) { lines.push('| ' + rows[0].join(' | ') + ' |'); lines.push('| ' + rows[0].map(() => '---').join(' | ') + ' |'); for (let r = 1; r < rows.length; r++) lines.push('| ' + rows[r].join(' | ') + ' |'); lines.push(''); } i = j - 1; break; }\n      case 'table_row': break;\n      case 'child_page': lines.push(`[[${content.title || 'Untitled'}]]`); lines.push(''); break;\n      case 'child_database': lines.push(`[[${content.title || 'Untitled Database'}]]`); lines.push(''); break;\n      case 'column_list': case 'column': case 'table_of_contents': case 'breadcrumb': break;\n      default: if (content?.rich_text) { const text = richTextToMd(content.rich_text); if (text) lines.push(text); lines.push(''); } break;\n    }\n    i++;\n  }\n  return lines.join('\\n').replace(/\\n{3,}/g, '\\n\\n').trim();\n}\nfunction richTextToMd(arr) {\n  if (!arr || !Array.isArray(arr)) return '';\n  return arr.map(rt => {\n    let text = rt.plain_text || ''; if (!text) return '';\n    const ann = rt.annotations || {};\n    if (ann.code) text = `\\`${text}\\``;\n    if (ann.bold) text = `**${text}**`;\n    if (ann.italic) text = `*${text}*`;\n    if (ann.strikethrough) text = `~~${text}~~`;\n    if (rt.href) text = `[${text}](${rt.href})`;\n    return text;\n  }).join('');\n}\nconst blocks = $input.all();\nconst markdown = blocksToMarkdown(blocks);\nconst pageData = $('Filter New/Updated').item.json;\nconst pageId = pageData.id || '';\nconst lastEdited = pageData.last_edited_time || '';\nlet title = 'Untitled';\nfor (const [key, val] of Object.entries(pageData.properties || {})) {\n  if (val.type === 'title' && val.title?.length > 0) { title = val.title.map(t => t.plain_text).join(''); break; }\n}\nconst date = new Date().toISOString().split('T')[0];\nconst createdTime = pageData.created_time ? pageData.created_time.split('T')[0] : date;\nconst lastEditedDate = lastEdited ? lastEdited.split('T')[0] : date;\nconst fm = `---\\ntitle: \"${title.replace(/\"/g, '\\\\\"')}\"\\nsource: notion\\nnotion_id: ${pageId}\\ncreated: ${createdTime}\\nlast_edited: ${lastEditedDate}\\nsynced_at: ${new Date().toISOString()}\\ntags: []\\n---\\n`;\nconst fullContent = `${fm}\\n# ${title}\\n\\n${markdown}\\n`;\nconst safeName = title.replace(/[<>:\"|?*\\/\\\\]/g, '').replace(/\\s+/g, ' ').trim().substring(0, 100);\nreturn [{ json: { markdown: fullContent, fileName: `${safeName}.md`, pageId, lastEdited, title } }];"
+      },
+      "notes": "Comprehensive Notion block-to-markdown converter."
+    },
+    {
+      "id": "to-binary-sync",
+      "name": "Convert to File",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1100, 0],
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst newItems = [];\nfor (const item of items) {\n  const binaryData = await this.helpers.prepareBinaryData(Buffer.from(item.json.markdown, 'utf-8'), item.json.fileName, 'text/markdown');\n  newItems.push({ json: { fileName: item.json.fileName, pageId: item.json.pageId, lastEdited: item.json.lastEdited, title: item.json.title }, binary: { data: binaryData } });\n}\nreturn newItems;"
+      },
+      "notes": "Converts markdown to binary for disk write"
+    },
+    {
+      "id": "write-obsidian-sync",
+      "name": "Write to Obsidian",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1.1,
+      "position": [1320, 0],
+      "parameters": {
+        "operation": "write",
+        "fileName": "=/Users/nickgrandis/Obsidian/Vault/Notion/Synced/{{ $json.fileName }}",
+        "dataPropertyName": "data",
+        "options": {}
+      },
+      "notes": "Writes markdown to Obsidian vault Synced subfolder."
+    },
+    {
+      "id": "update-sync-state",
+      "name": "Update Sync State",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1540, 0],
+      "parameters": {
+        "jsCode": "const staticData = $getWorkflowStaticData('global');\nif (!staticData.syncState) staticData.syncState = {};\nfor (const item of $input.all()) {\n  if (item.json.pageId && item.json.lastEdited) {\n    staticData.syncState[item.json.pageId] = item.json.lastEdited;\n  }\n}\nstaticData.lastSyncAt = new Date().toISOString();\nreturn $input.all();"
+      },
+      "notes": "Persists last_edited_time per page to avoid reprocessing."
+    }
+  ],
+  "connections": {
+    "Every 15 Minutes": { "main": [[{ "node": "Search Recent Pages", "type": "main", "index": 0 }]] },
+    "Search Recent Pages": { "main": [[{ "node": "Filter New/Updated", "type": "main", "index": 0 }]] },
+    "Filter New/Updated": { "main": [[{ "node": "Get Page Blocks", "type": "main", "index": 0 }]] },
+    "Get Page Blocks": { "main": [[{ "node": "Convert to Markdown", "type": "main", "index": 0 }]] },
+    "Convert to Markdown": { "main": [[{ "node": "Convert to File", "type": "main", "index": 0 }]] },
+    "Convert to File": { "main": [[{ "node": "Write to Obsidian", "type": "main", "index": 0 }]] },
+    "Write to Obsidian": { "main": [[{ "node": "Update Sync State", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/New_York",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  }
+}

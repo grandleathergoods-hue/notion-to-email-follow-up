@@ -1,0 +1,269 @@
+{
+  "name": "Notion Meeting Transcript Processor",
+  "nodes": [
+    {
+      "id": "trigger-1",
+      "name": "Every 10 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [0, 0],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 10
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "notion-search",
+      "name": "Find New Transcripts",
+      "type": "n8n-nodes-base.notion",
+      "typeVersion": 2.2,
+      "position": [220, 0],
+      "parameters": {
+        "resource": "page",
+        "operation": "search",
+        "text": "",
+        "simple": true,
+        "options": {
+          "filter": {
+            "filters": [
+              {
+                "condition": "is_not_empty"
+              }
+            ]
+          },
+          "sort": {
+            "sortValue": [
+              {
+                "direction": "descending",
+                "timestamp": "last_edited_time"
+              }
+            ]
+          }
+        },
+        "limit": 10
+      },
+      "credentials": {
+        "notionApi": {
+          "id": "",
+          "name": "Notion account"
+        }
+      },
+      "notes": "Searches for recent Notion pages sorted by last_edited_time descending."
+    },
+    {
+      "id": "filter-recent",
+      "name": "Filter Recent Only",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 0],
+      "parameters": {
+        "jsCode": "// Filter to pages edited in the last 10 minutes\nconst TEN_MINUTES = 10 * 60 * 1000;\nconst cutoff = new Date(Date.now() - TEN_MINUTES).toISOString();\n\nconst filtered = $input.all().filter(item => {\n  const lastEdited = item.json.last_edited_time || item.json.properties?.last_edited_time;\n  if (!lastEdited) return true;\n  return new Date(lastEdited) >= new Date(cutoff);\n});\n\n// Return filtered items — empty array stops downstream nodes\nreturn filtered.map(item => ({ json: item.json }));"
+      },
+      "notes": "Filters to only pages edited in the last 10 minutes to avoid reprocessing"
+    },
+    {
+      "id": "notion-blocks",
+      "name": "Get Page Content",
+      "type": "n8n-nodes-base.notion",
+      "typeVersion": 2.2,
+      "position": [660, 0],
+      "parameters": {
+        "resource": "block",
+        "operation": "getAll",
+        "blockId": {
+          "mode": "id",
+          "__rl": true,
+          "value": "={{ $json.id }}"
+        },
+        "returnAll": true
+      },
+      "credentials": {
+        "notionApi": {
+          "id": "",
+          "name": "Notion account"
+        }
+      },
+      "notes": "Fetches all child blocks (content) from each Notion page"
+    },
+    {
+      "id": "extract-text",
+      "name": "Extract Transcript Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [880, 0],
+      "parameters": {
+        "jsCode": "// Extract plain text from Notion blocks\nfunction extractText(blocks) {\n  const lines = [];\n  for (const block of blocks) {\n    const b = block.json || block;\n    const type = b.type;\n    if (!type) continue;\n\n    const content = b[type];\n    if (!content) continue;\n\n    if (content.rich_text && Array.isArray(content.rich_text)) {\n      const text = content.rich_text.map(rt => rt.plain_text || '').join('');\n      if (text) {\n        switch (type) {\n          case 'heading_1': lines.push(`# ${text}`); break;\n          case 'heading_2': lines.push(`## ${text}`); break;\n          case 'heading_3': lines.push(`### ${text}`); break;\n          case 'bulleted_list_item': lines.push(`- ${text}`); break;\n          case 'numbered_list_item': lines.push(`1. ${text}`); break;\n          case 'to_do': lines.push(`- [${content.checked ? 'x' : ' '}] ${text}`); break;\n          case 'toggle': lines.push(`> ${text}`); break;\n          case 'quote': lines.push(`> ${text}`); break;\n          case 'callout': lines.push(`> ${text}`); break;\n          default: lines.push(text);\n        }\n      }\n    }\n\n    if (type === 'divider') lines.push('---');\n  }\n  return lines.join('\\n');\n}\n\nconst transcript = extractText($input.all());\nconst pageId = $input.first().json?.parent?.page_id || $input.first().json?.parent?.block_id || '';\n\nreturn [{\n  json: {\n    transcript,\n    pageId,\n    processedAt: new Date().toISOString()\n  }\n}];"
+      },
+      "notes": "Flattens Notion blocks into plain text transcript"
+    },
+    {
+      "id": "claude-api",
+      "name": "Claude: Extract Data",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [1100, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-api-key", "value": "={{ $credentials.httpHeaderAuth.value }}" },
+            { "name": "anthropic-version", "value": "2023-06-01" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"claude-sonnet-4-20250514\",\n  \"max_tokens\": 4096,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"You are a sales intelligence assistant for a Rubrik Account Executive covering Federal, Tribal Nations, and Healthcare accounts.\\n\\nAnalyze the following meeting transcript and extract structured data. Return ONLY valid JSON — no markdown fences, no preamble, no explanation.\\n\\n<transcript>\\n{{ $json.transcript }}\\n</transcript>\\n\\nReturn this exact JSON structure:\\n\\n{\\n  \\\"account\\\": {\\n    \\\"name\\\": \\\"string — organization name mentioned in the meeting\\\",\\n    \\\"type\\\": \\\"Tribal Nation | Federal Agency | Healthcare | Other\\\"\\n  },\\n  \\\"contacts\\\": [\\n    {\\n      \\\"name\\\": \\\"string — full name\\\",\\n      \\\"title\\\": \\\"string — job title if mentioned, otherwise null\\\",\\n      \\\"reports_to\\\": \\\"string — manager/supervisor name if mentioned, otherwise null\\\",\\n      \\\"has_budget_authority\\\": \\\"boolean — true if they control or influence purchasing decisions\\\",\\n      \\\"champion_potential\\\": \\\"none | low | medium | high — based on engagement, advocacy signals, and willingness to advance the deal\\\"\\n    }\\n  ],\\n  \\\"topics\\\": [],\\n  \\\"current_state\\\": {\\n    \\\"incumbent_backup\\\": \\\"string — current backup/recovery vendor if mentioned, otherwise null\\\",\\n    \\\"pain_points\\\": [],\\n    \\\"dr_maturity\\\": \\\"unknown | ad-hoc | basic | managed | optimized — based on their disaster recovery posture\\\"\\n  },\\n  \\\"opportunity\\\": {\\n    \\\"timeline\\\": \\\"string — procurement or decision timeline if mentioned, otherwise null\\\",\\n    \\\"budget_status\\\": \\\"unknown | no budget | exploring | allocated | approved\\\",\\n    \\\"blockers\\\": []\\n  },\\n  \\\"action_items\\\": [\\n    {\\n      \\\"task\\\": \\\"string — specific next step\\\",\\n      \\\"owner\\\": \\\"string — who is responsible (use 'Me' for the Rubrik AE)\\\",\\n      \\\"deadline\\\": \\\"string — date or timeframe if mentioned, otherwise null\\\"\\n    }\\n  ],\\n  \\\"summary\\\": \\\"string — 2-3 sentence summary of the meeting focusing on deal-relevant takeaways\\\",\\n  \\\"follow_up_email\\\": {\\n    \\\"to\\\": \\\"string — primary contact's name\\\",\\n    \\\"subject\\\": \\\"string — clear, professional subject line\\\",\\n    \\\"body\\\": \\\"string — under 200 words, professional tone, references specific discussion points from the meeting, includes concrete next steps\\\"\\n  }\\n}\\n\\nRules:\\n- \\\"topics\\\" must only contain values from this list: Identity Resilience, Cyber Recovery, Orchestrated Recovery, DR Testing, Epic Healthcare, M365 Protection, Competitive-Commvault, Competitive-Cohesity, Competitive-Veeam, Competitive-Arcserve\\n- Omit any topic not clearly discussed in the transcript\\n- For \\\"champion_potential\\\", look for signals like: asking detailed technical questions, volunteering to set up internal meetings, sharing org pain points unprompted, expressing urgency\\n- For \\\"has_budget_authority\\\", look for signals like: discussing funding, procurement timelines, signing authority, or budget cycles\\n- The \\\"follow_up_email.body\\\" must be under 200 words, reference at least one specific point from the meeting, and end with a clear call to action\\n- If information is not available in the transcript, use null for strings and empty arrays for lists — do not guess\"\n    }\n  ]\n}",
+        "options": { "timeout": 60000 }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Anthropic API Key"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "notes": "Calls Claude API with the extraction prompt. Configure httpHeaderAuth credential with your Anthropic API key."
+    },
+    {
+      "id": "parse-response",
+      "name": "Parse Claude Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1320, 0],
+      "parameters": {
+        "jsCode": "// Parse the Claude API response and extract the JSON\nconst response = $input.first().json;\nconst content = response.content?.[0]?.text || '';\n\nlet extracted;\ntry {\n  extracted = JSON.parse(content);\n} catch (e) {\n  const match = content.match(/```(?:json)?\\s*([\\s\\S]*?)```/);\n  if (match) {\n    extracted = JSON.parse(match[1].trim());\n  } else {\n    throw new Error(`Failed to parse Claude response as JSON: ${content.substring(0, 200)}`);\n  }\n}\n\nconst pageId = $('Extract Transcript Text').first().json.pageId;\nconst processedAt = $('Extract Transcript Text').first().json.processedAt;\n\nreturn [{\n  json: {\n    ...extracted,\n    _meta: {\n      pageId,\n      processedAt,\n      model: response.model || 'claude-sonnet-4-20250514',\n      inputTokens: response.usage?.input_tokens,\n      outputTokens: response.usage?.output_tokens\n    }\n  }\n}];"
+      },
+      "notes": "Parses the JSON from Claude's response, handles code fences if present"
+    },
+    {
+      "id": "format-slack",
+      "name": "Format Slack Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1540, 0],
+      "parameters": {
+        "jsCode": "const data = $input.first().json;\nconst email = data.follow_up_email || {};\nconst account = data.account || {};\nconst contacts = data.contacts || [];\nconst actionItems = data.action_items || [];\nconst topics = data.topics || [];\n\nconst contactList = contacts.map(c => {\n  let line = `\\u2022 *${c.name}*`;\n  if (c.title) line += ` \\u2014 ${c.title}`;\n  if (c.champion_potential && c.champion_potential !== 'none') {\n    line += ` (Champion: ${c.champion_potential})`;\n  }\n  return line;\n}).join('\\n');\n\nconst actionList = actionItems.map(a => {\n  let line = `\\u2022 ${a.task} \\u2014 _${a.owner}_`;\n  if (a.deadline) line += ` (by ${a.deadline})`;\n  return line;\n}).join('\\n');\n\nconst slackText = [\n  `*Meeting Transcript Processed* :memo:`,\n  `*Account:* ${account.name || 'Unknown'} (${account.type || 'Unknown'})`,\n  topics.length > 0 ? `*Topics:* ${topics.join(', ')}` : null,\n  '',\n  `*Summary:*\\n${data.summary || 'No summary available'}`,\n  '',\n  contacts.length > 0 ? `*Contacts:*\\n${contactList}` : null,\n  '',\n  actionItems.length > 0 ? `*Action Items:*\\n${actionList}` : null,\n  '',\n  '---',\n  `*Draft Follow-Up Email*`,\n  `*To:* ${email.to || 'N/A'}`,\n  `*Subject:* ${email.subject || 'N/A'}`,\n  '',\n  email.body || 'No email body generated',\n  '',\n  '---',\n  `_Processed at ${data._meta?.processedAt || new Date().toISOString()} | Model: ${data._meta?.model || 'unknown'} | Tokens: ${data._meta?.inputTokens || '?'}in/${data._meta?.outputTokens || '?'}out_`\n].filter(line => line !== null).join('\\n');\n\nreturn [{ json: { slackText, ...data } }];"
+      },
+      "notes": "Formats extracted data into a rich Slack message with email draft"
+    },
+    {
+      "id": "slack-post",
+      "name": "Post to Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.4,
+      "position": [1760, 0],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "mode": "name",
+          "__rl": true,
+          "value": ""
+        },
+        "text": "={{ $json.slackText }}",
+        "otherOptions": {
+          "unfurl_links": false,
+          "unfurl_media": false
+        }
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "",
+          "name": "Slack account"
+        }
+      },
+      "notes": "Posts the formatted message to your Slack channel. Set the channel name/ID in the channelId field."
+    },
+    {
+      "id": "format-obsidian",
+      "name": "Format Obsidian Export",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1980, 0],
+      "parameters": {
+        "jsCode": "const data = $input.first().json;\nconst account = data.account || {};\nconst contacts = data.contacts || [];\nconst topics = data.topics || [];\nconst currentState = data.current_state || {};\nconst opportunity = data.opportunity || {};\nconst actionItems = data.action_items || [];\nconst email = data.follow_up_email || {};\nconst meta = data._meta || {};\n\nconst date = new Date().toISOString().split('T')[0];\nconst contactLinks = contacts.map(c => `  - \"[[${c.name}]]\"`).join('\\n');\nconst tagList = topics.map(t => `  - ${t.replace(/\\s+/g, '-')}`).join('\\n');\n\nconst contactRows = contacts.map(c =>\n  `| [[${c.name}]] | ${c.title || 'N/A'} | ${c.reports_to || 'N/A'} | ${c.has_budget_authority || false} | ${c.champion_potential || 'none'} |`\n).join('\\n');\n\nconst painPoints = (currentState.pain_points || []).map(p => `- ${p}`).join('\\n');\n\nconst actionList = actionItems.map(a => {\n  let line = `- [ ] **${a.task}** \\u2014 _${a.owner}_`;\n  if (a.deadline) line += ` (by ${a.deadline})`;\n  return line;\n}).join('\\n');\n\nconst blockers = (opportunity.blockers || []).map(b => `  - ${b}`).join('\\n');\n\nconst notionUrl = meta.pageId ? `https://notion.so/${meta.pageId.replace(/-/g, '')}` : '';\n\nconst markdown = `---\ndate: ${date}\naccount: \"[[${account.name || 'Unknown'}]]\"\naccount_type: ${account.type || 'Unknown'}\ncontacts:\n${contactLinks || '  - none'}\ntags:\n${tagList || '  - untagged'}\nincumbent: ${currentState.incumbent_backup || 'unknown'}\ntimeline: ${opportunity.timeline || 'unknown'}\nbudget_status: ${opportunity.budget_status || 'unknown'}\ndr_maturity: ${currentState.dr_maturity || 'unknown'}\nnotion_url: ${notionUrl}\n---\n\n## Summary\n${data.summary || 'No summary available'}\n\n## Contacts\n| Name | Title | Reports To | Budget Authority | Champion Potential |\n|------|-------|------------|------------------|--------------------|\\n${contactRows || '| N/A | N/A | N/A | N/A | N/A |'}\n\n## Pain Points\n${painPoints || '- None identified'}\n\n## Action Items\n${actionList || '- None identified'}\n\n## Opportunity\n- **Timeline:** ${opportunity.timeline || 'Unknown'}\n- **Budget:** ${opportunity.budget_status || 'Unknown'}\n- **Blockers:**\n${blockers || '  - None identified'}\n\n## Follow-Up Email Draft\n**To:** ${email.to || 'N/A'}\n**Subject:** ${email.subject || 'N/A'}\n\n${email.body || 'No email body generated'}\n`;\n\nconst safeName = (account.name || 'meeting').replace(/[^a-zA-Z0-9-_ ]/g, '').replace(/\\s+/g, '-');\nconst fileName = `${date}-${safeName}.md`;\n\nreturn [{\n  json: { markdown, fileName, ...data }\n}];"
+      },
+      "notes": "Renders the Obsidian markdown template with extracted data"
+    },
+    {
+      "id": "to-binary",
+      "name": "Convert to File",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2200, 0],
+      "parameters": {
+        "jsCode": "// Convert markdown string to binary for file write\nconst items = $input.all();\nconst newItems = [];\n\nfor (const item of items) {\n  const markdown = item.json.markdown;\n  const fileName = item.json.fileName;\n\n  const binaryData = await this.helpers.prepareBinaryData(\n    Buffer.from(markdown, 'utf-8'),\n    fileName,\n    'text/markdown'\n  );\n\n  newItems.push({\n    json: { fileName },\n    binary: { data: binaryData }\n  });\n}\n\nreturn newItems;"
+      },
+      "notes": "Converts markdown string to binary data for disk write"
+    },
+    {
+      "id": "write-file",
+      "name": "Write to Obsidian Vault",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1.1,
+      "position": [2420, 0],
+      "parameters": {
+        "operation": "write",
+        "fileName": "=/data/obsidian-vault/meetings/{{ $json.fileName }}",
+        "dataPropertyName": "data",
+        "options": {}
+      },
+      "notes": "Writes the enriched markdown file to the Obsidian vault. UPDATE the path to match your mounted Obsidian vault directory inside Docker."
+    }
+  ],
+  "connections": {
+    "Every 10 Minutes": {
+      "main": [[{ "node": "Find New Transcripts", "type": "main", "index": 0 }]]
+    },
+    "Find New Transcripts": {
+      "main": [[{ "node": "Filter Recent Only", "type": "main", "index": 0 }]]
+    },
+    "Filter Recent Only": {
+      "main": [[{ "node": "Get Page Content", "type": "main", "index": 0 }]]
+    },
+    "Get Page Content": {
+      "main": [[{ "node": "Extract Transcript Text", "type": "main", "index": 0 }]]
+    },
+    "Extract Transcript Text": {
+      "main": [[{ "node": "Claude: Extract Data", "type": "main", "index": 0 }]]
+    },
+    "Claude: Extract Data": {
+      "main": [[{ "node": "Parse Claude Response", "type": "main", "index": 0 }]]
+    },
+    "Parse Claude Response": {
+      "main": [[{ "node": "Format Slack Message", "type": "main", "index": 0 }]]
+    },
+    "Format Slack Message": {
+      "main": [[
+        { "node": "Post to Slack", "type": "main", "index": 0 },
+        { "node": "Format Obsidian Export", "type": "main", "index": 0 }
+      ]]
+    },
+    "Format Obsidian Export": {
+      "main": [[{ "node": "Convert to File", "type": "main", "index": 0 }]]
+    },
+    "Convert to File": {
+      "main": [[{ "node": "Write to Obsidian Vault", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/New_York",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  }
+}
